@@ -6,6 +6,7 @@ import random
 import time
 from typing import Any
 
+from datagen.dependency import get_safe_table_for_operation, has_child_records
 from datagen.generator import generate_row, generate_value_for_column
 from datagen.profile import make_connection, load_schema
 
@@ -48,18 +49,49 @@ def run_worker(profile: dict) -> None:
 
     conn = make_connection(profile)
     try:
+        failed_attempts = 0
+        max_retries = 3
+        
         while True:
-            table_name = random.choice(tables)
-            table_meta = schema_data["tables"][table_name]
             operation = _pick_operation(weights)
+            table_name = None
+            attempted = set()
+            
+            # Try to find a safe table for this operation
+            for _ in range(len(tables)):
+                candidate = get_safe_table_for_operation(schema_data, operation, attempted)
+                if not candidate:
+                    break
+                attempted.add(candidate)
+                table_name = candidate
+                break
+            
+            if not table_name:
+                # Fallback: random table
+                table_name = random.choice(tables)
+            
+            table_meta = schema_data["tables"][table_name]
 
             try:
-                _execute_dml(conn, schema_owner, table_name, table_meta, operation)
+                _execute_dml(conn, schema_owner, table_name, table_meta, operation, schema_data)
                 conn.commit()
                 logger.info("%-6s %s.%s", operation.upper(), schema_owner, table_name)
+                failed_attempts = 0
             except Exception as exc:
                 conn.rollback()
+                error_msg = str(exc)
+                
+                # Check if it's an FK constraint violation
+                is_fk_error = "ORA-02291" in error_msg or "ORA-02292" in error_msg or "ORA-02290" in error_msg
+                
                 logger.warning("DML failed (%s %s): %s", operation, table_name, exc)
+                
+                # If we hit FK errors repeatedly, skip this table/operation combo
+                if is_fk_error:
+                    failed_attempts += 1
+                    if failed_attempts > max_retries:
+                        failed_attempts = 0
+                
                 # Reconnect if the connection was lost
                 conn = _ensure_connection(conn, profile)
 
@@ -83,7 +115,7 @@ def _pick_operation(weights: dict) -> str:
     return random.choices(ops, weights=probs, k=1)[0]
 
 
-def _execute_dml(conn, schema_owner: str, table_name: str, table_meta: dict, operation: str) -> None:
+def _execute_dml(conn, schema_owner: str, table_name: str, table_meta: dict, operation: str, schema_data: dict = None) -> None:
     full_table = f"{schema_owner}.{table_name}"
     pk_cols: list[str] = table_meta.get("primary_keys", [])
 
@@ -106,6 +138,10 @@ def _execute_dml(conn, schema_owner: str, table_name: str, table_meta: dict, ope
         _do_update(conn, full_table, col["name"], value, pk_cols, pk_values)
 
     elif operation == "delete":
+        # Check if this table has child records via FK
+        if schema_data and has_child_records(conn, schema_owner, table_name, schema_data):
+            raise RuntimeError(f"Cannot delete from {table_name}: has dependent child records")
+        
         pk_values = _fetch_random_pk(conn, full_table, pk_cols)
         if not pk_values:
             return
