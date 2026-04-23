@@ -1,0 +1,5 @@
+oracledb>=2.0.0
+faker>=24.0.0
+click>=8.1.0
+questionary>=2.0.0
+cryptography>=42.0.0

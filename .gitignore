@@ -1,0 +1,27 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+# Egg / distribution
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PID and log files
+.datagen.pid
+datagen-worker.log
+
+# Profiles (contain passwords — do not commit)
+profiles/
+
+# OS
+.DS_Store
+Thumbs.db
