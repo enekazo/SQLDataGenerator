@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from datagen.dependency import get_safe_table_for_operation, has_child_records
-from datagen.generator import generate_row, generate_value_for_column
+from datagen.generator import generate_row, generate_value_for_column, _sample_fk
 from datagen.profile import make_connection, load_schema
 
 logger = logging.getLogger(__name__)
@@ -54,20 +54,14 @@ def run_worker(profile: dict) -> None:
         
         while True:
             operation = _pick_operation(weights)
-            table_name = None
-            attempted = set()
-            
-            # Try to find a safe table for this operation
-            for _ in range(len(tables)):
-                candidate = get_safe_table_for_operation(schema_data, operation, attempted)
-                if not candidate:
-                    break
-                attempted.add(candidate)
-                table_name = candidate
-                break
-            
+            table_name = get_safe_table_for_operation(
+                schema_data,
+                operation,
+                attempted_tables=set(),
+                conn=conn,
+                schema_owner=schema_owner,
+            )
             if not table_name:
-                # Fallback: random table
                 table_name = random.choice(tables)
             
             table_meta = schema_data["tables"][table_name]
@@ -134,7 +128,23 @@ def _execute_dml(conn, schema_owner: str, table_name: str, table_meta: dict, ope
         if not update_cols:
             return
         col = random.choice(update_cols)
-        value = generate_value_for_column(col)
+        fk_map: dict[str, dict] = {
+            fk["column"]: fk for fk in table_meta.get("foreign_keys", [])
+        }
+        fk_info = fk_map.get(col["name"])
+
+        # For FK columns, sample an existing parent value to preserve referential integrity.
+        if fk_info:
+            value = _sample_fk(
+                conn,
+                schema_owner,
+                fk_info["references_table"],
+                fk_info["references_column"],
+            )
+            if value is None:
+                return
+        else:
+            value = generate_value_for_column(col)
         _do_update(conn, full_table, col["name"], value, pk_cols, pk_values)
 
     elif operation == "delete":

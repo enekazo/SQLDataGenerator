@@ -65,6 +65,8 @@ def get_safe_table_for_operation(
     schema_data: dict,
     operation: str,
     attempted_tables: Optional[set[str]] = None,
+    conn=None,
+    schema_owner: str = "",
 ) -> Optional[str]:
     """
     Return a table name that is safe for the given operation,
@@ -81,17 +83,24 @@ def get_safe_table_for_operation(
     dependencies = build_dependency_graph(schema_data)
     
     if operation == "insert":
-        # Find tables that have all dependencies already in DB
-        # For now, just prefer root tables (no dependencies)
-        root_tables = [t for t, deps in dependencies.items() if not deps]
-        
-        if root_tables:
-            candidates = [t for t in root_tables if t not in attempted_tables]
-            return random.choice(candidates) if candidates else None
-        
-        # Fallback: any table not yet attempted
         candidates = [t for t in dependencies if t not in attempted_tables]
-        return random.choice(candidates) if candidates else None
+        if not candidates:
+            return None
+
+        # Prefer tables whose FK parent tables already have rows.
+        ready_tables = [
+            table for table in candidates
+            if _dependencies_satisfied_for_insert(conn, schema_owner, dependencies, table)
+        ]
+        if ready_tables:
+            return random.choice(ready_tables)
+
+        # Fallback: roots first when no table is ready yet.
+        root_tables = [t for t in candidates if not dependencies[t]]
+        if root_tables:
+            return random.choice(root_tables)
+
+        return random.choice(candidates)
     
     elif operation == "delete":
         # Find leaf tables (no other table depends on them)
@@ -142,3 +151,26 @@ def has_child_records(
                 pass
     
     return False
+
+
+def _dependencies_satisfied_for_insert(conn, schema_owner: str, dependencies: dict[str, set[str]], table_name: str) -> bool:
+    deps = dependencies.get(table_name, set())
+    if not deps:
+        return True
+    if conn is None or not schema_owner:
+        return False
+
+    for parent_table in deps:
+        if not _table_has_rows(conn, schema_owner, parent_table):
+            return False
+    return True
+
+
+def _table_has_rows(conn, schema_owner: str, table_name: str) -> bool:
+    try:
+        sql = f"SELECT 1 FROM {schema_owner}.{table_name} WHERE ROWNUM <= 1"
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchone() is not None
+    except Exception:
+        return False
